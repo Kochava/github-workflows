@@ -113,11 +113,16 @@ jobs:
       # Checkout go code to test.
       - name: Checkout repo
         uses: actions/checkout@v4
-      # Setup Go.
+      # Setup Go from the module's go.mod, not the latest release: build
+      # coverage.txt merges this job's unit coverage with the integration
+      # binary's, which is usually built by the app's Dockerfile on the Go
+      # version the module declares. Go 1.27 changed coverage block boundaries,
+      # so profiles from mismatched Go versions merge into overlapping blocks
+      # that Codecov reports as partials.
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: "^1"
+          go-version-file: ${{ matrix.module }}/go.mod
       # Login to Artifact Registry if configured.
       - name: Login to Artifact Registry
         env:
