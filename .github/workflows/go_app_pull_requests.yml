@@ -26,13 +26,27 @@ on:
         description: "The duration before tests are stopped"
         type: string
         default: "10m"
+      # Coverage switches. Each is independent: run Codecov, GitHub Code
+      # Quality, or both (e.g. while migrating off Codecov).
+      CODECOV_ENABLED:
+        description: "Upload test results and coverage to Codecov. Requires the CODECOV_TOKEN secret."
+        type: boolean
+        default: true
+      GH_CODE_COVERAGE_ENABLED:
+        description: "Upload coverage to GitHub Code Quality, as separate unit and integration reports. Code Quality must be enabled on the repository. Tested with single-module repositories only."
+        type: boolean
+        default: false
+      GH_PATCH_COVERAGE_MIN:
+        description: "Fail the coverage job when coverage of the lines changed by the pull request is below this percentage (diff-cover). 0 disables the check."
+        type: number
+        default: 0
     secrets:
       GH_CI_PAT:
         description: 'Token password for GitHub auth'
         required: true
       CODECOV_TOKEN:
-        description: 'Token for Codecov'
-        required: true
+        description: 'Token for Codecov. Required when CODECOV_ENABLED is true.'
+        required: false
       ARTIFACT_REGISTRY:
         description: 'Artifact Registry address to which to publish (leave blank to not publish)'
         required: false
@@ -113,6 +127,16 @@ jobs:
       matrix:
         module: ${{ fromJson(needs.discover-modules.outputs.modules) }}
     steps:
+      # Fail fast with a clear message rather than a Codecov upload error later.
+      - name: Check Codecov token
+        if: ${{ inputs.CODECOV_ENABLED }}
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        run: |
+          if [ -z "$CODECOV_TOKEN" ]; then
+            echo "::error::CODECOV_ENABLED is true but the CODECOV_TOKEN secret is empty. Pass CODECOV_TOKEN or set CODECOV_ENABLED: false."
+            exit 1
+          fi
       # Checkout go code to test.
       - name: Checkout repo
         uses: actions/checkout@v6
@@ -172,6 +196,7 @@ jobs:
           path: ${{ matrix.module }}/junit_report.xml
           reporter: java-junit
       - name: Upload unit test coverage results to Codecov
+        if: ${{ inputs.CODECOV_ENABLED }}
         uses: codecov/codecov-action@v7
         with:
           fail_ci_if_error: true # optional (default = false)
@@ -198,7 +223,7 @@ jobs:
           path: ${{ matrix.module }}/junit_integration_report.xml
           reporter: java-junit
       - name: Upload integration test results to Codecov
-        if: ${{ inputs.GO_TEST_INTEGRATION_ENABLED }}
+        if: ${{ inputs.GO_TEST_INTEGRATION_ENABLED && inputs.CODECOV_ENABLED }}
         uses: codecov/codecov-action@v7
         with:
           fail_ci_if_error: true # optional (default = false)
@@ -207,15 +232,21 @@ jobs:
           name: junit-integration-report-${{ strategy.job-index }}
           token: ${{ secrets.CODECOV_TOKEN }}
       # Coverage handling
+      # coverage.txt merges unit and integration coverage (Codecov, diff-cover).
+      # coverage-unit.txt and coverage-int.txt are the separate reports
+      # uploaded to GitHub Code Quality.
       - name: build coverage.txt
         working-directory: ${{ matrix.module }}
         run: |
+          go tool covdata textfmt -i=./coverage/unit -o coverage-unit.txt
           if [ -d coverage/int ] && [ "$(ls -A coverage/int)" ]; then
+            go tool covdata textfmt -i=./coverage/int -o coverage-int.txt
             go tool covdata textfmt -i=./coverage/int,./coverage/unit -o coverage.txt
           else
-            go tool covdata textfmt -i=./coverage/unit -o coverage.txt
+            cp coverage-unit.txt coverage.txt
           fi
       - name: Upload test coverage results to Codecov
+        if: ${{ inputs.CODECOV_ENABLED }}
         uses: codecov/codecov-action@v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -223,6 +254,96 @@ jobs:
           files: ${{ matrix.module }}/coverage.txt
           verbose: true
           fail_ci_if_error: true # optional (default = false)
+      # Hand the coverage profiles to the coverage job.
+      - name: Upload coverage profiles artifact
+        if: ${{ inputs.GH_CODE_COVERAGE_ENABLED || inputs.GH_PATCH_COVERAGE_MIN > 0 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-coverage-${{ strategy.job-index }}
+          path: |
+            ${{ matrix.module }}/coverage.txt
+            ${{ matrix.module }}/coverage-unit.txt
+            ${{ matrix.module }}/coverage-int.txt
+          if-no-files-found: error
+  coverage:
+    #
+    # uploads coverage to GitHub Code Quality and enforces patch coverage
+    #
+    needs: [discover-modules, test]
+    if: ${{ inputs.GH_CODE_COVERAGE_ENABLED || inputs.GH_PATCH_COVERAGE_MIN > 0 }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      code-quality: write
+    strategy:
+      matrix:
+        module: ${{ fromJson(needs.discover-modules.outputs.modules) }}
+    steps:
+      # Full history: diff-cover diffs against the merge base with the base branch.
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: 'stable'
+      # Use auth to get access to private Git repos for Go code dependencies.
+      - name: Configure git for private modules
+        env:
+          TOKEN: ${{ secrets.GH_CI_PAT }}
+          GITHUB_USERNAME: ${{ inputs.GH_CI_USER }}
+        run: git config --global url."https://${GITHUB_USERNAME}:${TOKEN}@github.com".insteadOf
+          "https://github.com"
+      # Same job-index as the test job's matrix entry for this module.
+      - name: Download coverage profiles
+        uses: actions/download-artifact@v4
+        with:
+          name: go-coverage-${{ strategy.job-index }}
+          path: ${{ matrix.module }}
+      # Code Quality and diff-cover accept only Cobertura XML.
+      - name: Convert coverage to Cobertura
+        id: convert
+        working-directory: ${{ matrix.module }}
+        run: |
+          for f in coverage coverage-unit coverage-int; do
+            if [ -f "$f.txt" ]; then
+              go run github.com/boumenot/gocover-cobertura@v1.5.0 < "$f.txt" > "$f.xml"
+            fi
+          done
+          echo "has_int=$([ -f coverage-int.xml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          mod="${{ matrix.module }}"
+          mod="${mod#./}"
+          if [ "$mod" = "." ]; then
+            echo "label_suffix=" >> "$GITHUB_OUTPUT"
+          else
+            echo "label_suffix=-${mod//\//-}" >> "$GITHUB_OUTPUT"
+          fi
+      # Separate reports: Code Quality counts a line as covered if any report
+      # covers it, and the dashboard can filter by label.
+      - name: Upload unit coverage to GitHub Code Quality
+        if: ${{ inputs.GH_CODE_COVERAGE_ENABLED }}
+        uses: actions/upload-code-coverage@v1
+        with:
+          file: ${{ matrix.module }}/coverage-unit.xml
+          language: Go
+          label: code-coverage/go-unit${{ steps.convert.outputs.label_suffix }}
+      - name: Upload integration coverage to GitHub Code Quality
+        if: ${{ inputs.GH_CODE_COVERAGE_ENABLED && steps.convert.outputs.has_int == 'true' }}
+        uses: actions/upload-code-coverage@v1
+        with:
+          file: ${{ matrix.module }}/coverage-int.xml
+          language: Go
+          label: code-coverage/go-integration${{ steps.convert.outputs.label_suffix }}
+      # Patch coverage on the merged (unit + integration) report.
+      - name: Check patch coverage
+        if: ${{ inputs.GH_PATCH_COVERAGE_MIN > 0 }}
+        working-directory: ${{ matrix.module }}
+        run: |
+          pipx run --spec diff-cover==12.0.0 diff-cover coverage.xml \
+            --compare-branch="origin/${{ github.base_ref }}" \
+            --fail-under=${{ inputs.GH_PATCH_COVERAGE_MIN }} \
+            --markdown-report "$GITHUB_STEP_SUMMARY"
   docker-build:
     #
     # ensures the docker image will build without pushing to the registry
