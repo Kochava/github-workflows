@@ -212,7 +212,7 @@ jobs:
       # Hand this module's report to the coverage job.
       - name: Upload coverage report artifact
         if: ${{ inputs.GH_CODE_COVERAGE_ENABLED }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: go-coverage-${{ strategy.job-index }}
           path: ${{ matrix.module }}/coverage.xml
@@ -234,7 +234,7 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v6
       - name: Download coverage reports
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: go-coverage-*
           path: coverage-reports
