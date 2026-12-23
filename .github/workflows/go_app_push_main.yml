@@ -34,7 +34,7 @@ on:
         type: boolean
         default: true
       GH_CODE_COVERAGE_ENABLED:
-        description: "Upload the default branch coverage baseline to GitHub Code Quality, as one merged unit + integration report. Code Quality must be enabled on the repository. Tested with single-module repositories only."
+        description: "Upload the default branch coverage baseline to GitHub Code Quality as one report for the whole repository (every Go module, unit + integration), labelled code-coverage/go. Code Quality must be enabled on the repository."
         type: boolean
         default: false
     secrets:
@@ -196,19 +196,33 @@ jobs:
           files: ${{ matrix.module }}/coverage.txt
           verbose: true
           fail_ci_if_error: true # optional (default = false)
-      # Hand the merged coverage profile to the coverage job.
-      - name: Upload coverage profile artifact
+      # Code Quality accepts only Cobertura XML. gocover-cobertura writes paths
+      # relative to the module; prefix the module directory so every module's
+      # report uses repository paths.
+      - name: Convert coverage to Cobertura
+        if: ${{ inputs.GH_CODE_COVERAGE_ENABLED }}
+        working-directory: ${{ matrix.module }}
+        run: |
+          go run github.com/boumenot/gocover-cobertura@v1.5.0 < coverage.txt > coverage.xml
+          mod="${{ matrix.module }}"
+          mod="${mod#./}"
+          if [ "$mod" != "." ]; then
+            sed -i "s#filename=\"#filename=\"$mod/#g" coverage.xml
+          fi
+      # Hand this module's report to the coverage job.
+      - name: Upload coverage report artifact
         if: ${{ inputs.GH_CODE_COVERAGE_ENABLED }}
         uses: actions/upload-artifact@v4
         with:
           name: go-coverage-${{ strategy.job-index }}
-          path: ${{ matrix.module }}/coverage.txt
+          path: ${{ matrix.module }}/coverage.xml
           if-no-files-found: error
   coverage:
     #
-    # uploads the default branch coverage baseline to GitHub Code Quality
+    # merges every module's coverage into one repository-wide report and
+    # uploads it to GitHub Code Quality as the default branch baseline
     #
-    needs: [discover-modules, test]
+    needs: test
     if: ${{ inputs.GH_CODE_COVERAGE_ENABLED }}
     runs-on: ubuntu-latest
     permissions:
@@ -216,50 +230,64 @@ jobs:
       code-quality: write
       # Lets the upload action find pull requests for pushed commits.
       pull-requests: read
-    strategy:
-      matrix:
-        module: ${{ fromJson(needs.discover-modules.outputs.modules) }}
     steps:
       - name: Checkout repo
         uses: actions/checkout@v6
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: 'stable'
-      # Use auth to get access to private Git repos for Go code dependencies.
-      - name: Configure git for private modules
-        env:
-          TOKEN: ${{ secrets.GH_CI_PAT }}
-          GITHUB_USERNAME: ${{ inputs.GH_CI_USER }}
-        run: git config --global url."https://${GITHUB_USERNAME}:${TOKEN}@github.com".insteadOf
-          "https://github.com"
-      # Same job-index as the test job's matrix entry for this module.
-      - name: Download coverage profile
+      - name: Download coverage reports
         uses: actions/download-artifact@v4
         with:
-          name: go-coverage-${{ strategy.job-index }}
-          path: ${{ matrix.module }}
-      # Code Quality accepts only Cobertura XML.
-      - name: Convert coverage to Cobertura
-        id: convert
-        working-directory: ${{ matrix.module }}
+          pattern: go-coverage-*
+          path: coverage-reports
+      # One report for the whole repository (every module, unit +
+      # integration), under the same label as the pull request workflow so
+      # pull requests compare like with like.
+      - name: Merge coverage reports
         run: |
-          go run github.com/boumenot/gocover-cobertura@v1.5.0 < coverage.txt > coverage.xml
-          mod="${{ matrix.module }}"
-          mod="${mod#./}"
-          if [ "$mod" = "." ]; then
-            echo "label_suffix=" >> "$GITHUB_OUTPUT"
-          else
-            echo "label_suffix=-${mod//\//-}" >> "$GITHUB_OUTPUT"
-          fi
-      # One merged (unit + integration) report, under the same label as the
-      # pull request workflow so pull requests compare like with like.
+          python3 - "$GITHUB_WORKSPACE" coverage-reports coverage.xml <<'PY'
+          import glob
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          workspace, reports_dir, out = sys.argv[1:4]
+          inputs = sorted(glob.glob(os.path.join(reports_dir, "**", "coverage.xml"), recursive=True))
+          if not inputs:
+              sys.exit("no coverage reports to merge")
+
+          root = ET.parse(inputs[0]).getroot()
+          packages = root.find("packages")
+          for path in inputs[1:]:
+              for pkg in ET.parse(path).getroot().find("packages"):
+                  packages.append(pkg)
+
+          # Totals from each class's own <lines>; method <lines> repeat them.
+          valid = covered = 0
+          for cls in root.iter("class"):
+              lines = cls.find("lines")
+              if lines is None:
+                  continue
+              for line in lines:
+                  valid += 1
+                  covered += int(line.get("hits", "0")) > 0
+          root.set("lines-valid", str(valid))
+          root.set("lines-covered", str(covered))
+          root.set("line-rate", f"{covered / valid:.4f}" if valid else "0")
+
+          sources = root.find("sources")
+          if sources is not None:
+              for source in list(sources):
+                  sources.remove(source)
+              ET.SubElement(sources, "source").text = workspace
+
+          ET.ElementTree(root).write(out, encoding="utf-8", xml_declaration=True)
+          print(f"merged {len(inputs)} module reports: {covered}/{valid} lines covered")
+          PY
       - name: Upload coverage to GitHub Code Quality
         uses: actions/upload-code-coverage@v1
         with:
-          file: ${{ matrix.module }}/coverage.xml
+          file: coverage.xml
           language: Go
-          label: code-coverage/go${{ steps.convert.outputs.label_suffix }}
+          label: code-coverage/go
   release:
     #
     # Create a GitHub Release based on conventional commits.
