@@ -34,7 +34,7 @@ on:
         type: boolean
         default: true
       GH_CODE_COVERAGE_ENABLED:
-        description: "Upload the default branch coverage baseline to GitHub Code Quality, as separate unit and integration reports. Code Quality must be enabled on the repository. Tested with single-module repositories only."
+        description: "Upload the default branch coverage baseline to GitHub Code Quality, as one merged unit + integration report. Code Quality must be enabled on the repository. Tested with single-module repositories only."
         type: boolean
         default: false
     secrets:
@@ -180,18 +180,13 @@ jobs:
           name: junit-integration-report-${{ strategy.job-index }}
           token: ${{ secrets.CODECOV_TOKEN }}
       # Coverage handling
-      # coverage.txt merges unit and integration coverage (Codecov).
-      # coverage-unit.txt and coverage-int.txt are the separate reports
-      # uploaded to GitHub Code Quality.
       - name: build coverage.txt
         working-directory: ${{ matrix.module }}
         run: |
-          go tool covdata textfmt -i=./coverage/unit -o coverage-unit.txt
           if [ -d coverage/int ] && [ "$(ls -A coverage/int)" ]; then
-            go tool covdata textfmt -i=./coverage/int -o coverage-int.txt
             go tool covdata textfmt -i=./coverage/int,./coverage/unit -o coverage.txt
           else
-            cp coverage-unit.txt coverage.txt
+            go tool covdata textfmt -i=./coverage/unit -o coverage.txt
           fi
       - name: Upload test coverage results to Codecov
         if: ${{ inputs.CODECOV_ENABLED }}
@@ -201,15 +196,13 @@ jobs:
           files: ${{ matrix.module }}/coverage.txt
           verbose: true
           fail_ci_if_error: true # optional (default = false)
-      # Hand the coverage profiles to the coverage job.
-      - name: Upload coverage profiles artifact
+      # Hand the merged coverage profile to the coverage job.
+      - name: Upload coverage profile artifact
         if: ${{ inputs.GH_CODE_COVERAGE_ENABLED }}
         uses: actions/upload-artifact@v4
         with:
           name: go-coverage-${{ strategy.job-index }}
-          path: |
-            ${{ matrix.module }}/coverage-unit.txt
-            ${{ matrix.module }}/coverage-int.txt
+          path: ${{ matrix.module }}/coverage.txt
           if-no-files-found: error
   coverage:
     #
@@ -241,7 +234,7 @@ jobs:
         run: git config --global url."https://${GITHUB_USERNAME}:${TOKEN}@github.com".insteadOf
           "https://github.com"
       # Same job-index as the test job's matrix entry for this module.
-      - name: Download coverage profiles
+      - name: Download coverage profile
         uses: actions/download-artifact@v4
         with:
           name: go-coverage-${{ strategy.job-index }}
@@ -251,12 +244,7 @@ jobs:
         id: convert
         working-directory: ${{ matrix.module }}
         run: |
-          for f in coverage-unit coverage-int; do
-            if [ -f "$f.txt" ]; then
-              go run github.com/boumenot/gocover-cobertura@v1.5.0 < "$f.txt" > "$f.xml"
-            fi
-          done
-          echo "has_int=$([ -f coverage-int.xml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          go run github.com/boumenot/gocover-cobertura@v1.5.0 < coverage.txt > coverage.xml
           mod="${{ matrix.module }}"
           mod="${mod#./}"
           if [ "$mod" = "." ]; then
@@ -264,21 +252,14 @@ jobs:
           else
             echo "label_suffix=-${mod//\//-}" >> "$GITHUB_OUTPUT"
           fi
-      # Labels must match the pull request workflow's so PRs compare like
-      # with like.
-      - name: Upload unit coverage to GitHub Code Quality
+      # One merged (unit + integration) report, under the same label as the
+      # pull request workflow so pull requests compare like with like.
+      - name: Upload coverage to GitHub Code Quality
         uses: actions/upload-code-coverage@v1
         with:
-          file: ${{ matrix.module }}/coverage-unit.xml
+          file: ${{ matrix.module }}/coverage.xml
           language: Go
-          label: code-coverage/go-unit${{ steps.convert.outputs.label_suffix }}
-      - name: Upload integration coverage to GitHub Code Quality
-        if: ${{ steps.convert.outputs.has_int == 'true' }}
-        uses: actions/upload-code-coverage@v1
-        with:
-          file: ${{ matrix.module }}/coverage-int.xml
-          language: Go
-          label: code-coverage/go-integration${{ steps.convert.outputs.label_suffix }}
+          label: code-coverage/go${{ steps.convert.outputs.label_suffix }}
   release:
     #
     # Create a GitHub Release based on conventional commits.
