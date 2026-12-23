@@ -41,6 +41,10 @@ on:
         description: "Upload the default branch coverage baseline to GitHub Code Quality as one report for the whole repository (every Go module, unit + integration), labelled code-coverage/go. Code Quality must be enabled on the repository."
         type: boolean
         default: false
+      RELEASE_ENABLED:
+        description: "Create a GitHub Release with semantic-release. Set false for repositories that release another way, such as release-please."
+        type: boolean
+        default: true
     secrets:
       GH_CI_PAT:
         description: 'Token password for GitHub auth'
@@ -302,6 +306,7 @@ jobs:
     name: 'Release to GitHub'
     runs-on: ubuntu-latest
     needs: test
+    if: ${{ inputs.RELEASE_ENABLED }}
     steps:
       # Checkout code to release.
       - name: Checkout repo
